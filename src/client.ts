@@ -130,8 +130,7 @@ export class Client {
     return `${year}-${month}-${day}T${hour}:${min}:${sec}${sign}${hours}:${minutes}`;
   }
 
-  private async doRequest<T>(method: string, path: string, body: unknown): Promise<T> {
-    const url = `${this.baseURL}${path}`;
+  private doRequest<T>(method: string, path: string, body: unknown): Promise<T> {
     const jsonBody = JSON.stringify(body);
     const timestamp = this.formatTimestamp();
     const signature = this.generateSignature(method, path, jsonBody, timestamp);
@@ -147,36 +146,44 @@ export class Client {
       'CHANNEL-ID': CHANNEL_ID,
     };
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const parsedUrl = new URL(`${this.baseURL}${path}`);
 
-    try {
-      const fetchOptions: RequestInit & { dispatcher?: unknown } = {
-        method,
-        headers,
-        body: jsonBody,
-        signal: controller.signal,
-      };
+    const options: https.RequestOptions = {
+      hostname: parsedUrl.hostname,
+      port: parsedUrl.port || 443,
+      path: parsedUrl.pathname,
+      method,
+      headers,
+      timeout: this.timeout,
+    };
 
-      // Use custom https agent for SSL cert pinning if available
-      if (this.httpsAgent) {
-        (fetchOptions as any).dispatcher = this.httpsAgent;
-      }
-
-      const response = await fetch(url, fetchOptions);
-      const responseBody = await response.text();
-
-      let parsed: T;
-      try {
-        parsed = JSON.parse(responseBody) as T;
-      } catch {
-        throw new Error(`Failed to parse response body: ${responseBody}`);
-      }
-
-      return parsed;
-    } finally {
-      clearTimeout(timeoutId);
+    if (this.httpsAgent) {
+      options.agent = this.httpsAgent;
     }
+
+    return new Promise<T>((resolve, reject) => {
+      const req = https.request(options, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const responseBody = Buffer.concat(chunks).toString('utf-8');
+          try {
+            resolve(JSON.parse(responseBody) as T);
+          } catch {
+            reject(new Error(`Failed to parse response body: ${responseBody}`));
+          }
+        });
+      });
+
+      req.on('error', (err) => reject(err));
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('Request timed out'));
+      });
+
+      req.write(jsonBody);
+      req.end();
+    });
   }
 
   // Service methods
